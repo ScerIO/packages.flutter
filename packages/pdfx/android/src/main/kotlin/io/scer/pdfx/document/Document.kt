@@ -19,13 +19,18 @@ class Document (
             "pagesCount" to pagesCount
         )
 
+    // API 35+: Page.finalize() takes the global PDFium lock while the renderer is open; keep pages until close.
+    private val openedPages = ArrayList<PdfRenderer.Page>()
+
     fun close() {
         documentRenderer.close()
         fileDescriptor.close()
+        synchronized(openedPages) { openedPages.clear() }
     }
 
     /**
      * Open page by page number (not index!)
      */
-    fun openPage(pageNumber: Int): PdfRenderer.Page = documentRenderer.openPage(pageNumber - 1)
+    fun openPage(pageNumber: Int): PdfRenderer.Page =
+        documentRenderer.openPage(pageNumber - 1).also { synchronized(openedPages) { openedPages.add(it) } }
 }
