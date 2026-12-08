@@ -193,7 +193,8 @@ public class SwiftPdfxPlugin: NSObject, FlutterPlugin, PdfxApi {
         #elseif os(macOS)
             registrar.textures.unregisterTexture(texId!)
         #endif
-            textures[texId!] = nil
+        textures[texId!]?.invalidate()
+        textures[texId!] = nil
     }
 
     public func resizeTextureMessage(_ message: ResizeTextureMessage, completion: @escaping (FlutterError?) -> Void) {
@@ -226,7 +227,11 @@ public class SwiftPdfxPlugin: NSObject, FlutterPlugin, PdfxApi {
         let tw = message.textureWidth?.intValue
         let th = message.textureHeight?.intValue
 
-        let pageTex = textures[texId!]!
+        guard let pageTex = textures[texId!] else {
+            return completion(FlutterError(code: "RENDER_ERROR",
+                                           message: "No texture of texId=\(String(describing: texId!))",
+                                       details: nil))
+        }
 
         if tw != nil && th != nil {
           pageTex.resize(width: tw!, height: th!)
@@ -237,29 +242,49 @@ public class SwiftPdfxPlugin: NSObject, FlutterPlugin, PdfxApi {
                                            message: "width/height nil",
                                        details: nil))
         }
+        let page: Page
         do {
-            let page = try self.pages.get(id: pageId)
-
-            try pageTex.updateTex(
-                page: page.renderer,
-                destX: destX!,
-                destY: destY!,
-                width: width!,
-                height: height!,
-                srcX: srcX!,
-                srcY: srcY!,
-                fullWidth: fw,
-                fullHeight: fh,
-                backgroundColor: backgroundColor,
-                allowAntialiasing: allowAntialiasing!
-            )
-            return completion(nil)
+            page = try self.pages.get(id: pageId)
         } catch {
             return completion(FlutterError(code: "RENDER_ERROR",
                                            message: "Cannot render texture",
                                        details: nil))
         }
+        let texWidth = pageTex.texWidth
+        let texHeight = pageTex.texHeight
 
+        // Serial queue: a CGPDFPage must not be drawn concurrently.
+        dispQueue.async {
+            let failure: FlutterError?
+            do {
+                try pageTex.updateTex(
+                    page: page.renderer,
+                    texWidth: texWidth,
+                    texHeight: texHeight,
+                    destX: destX!,
+                    destY: destY!,
+                    width: width!,
+                    height: height!,
+                    srcX: srcX!,
+                    srcY: srcY!,
+                    fullWidth: fw,
+                    fullHeight: fh,
+                    backgroundColor: backgroundColor,
+                    allowAntialiasing: allowAntialiasing!
+                )
+                failure = nil
+            } catch {
+                failure = FlutterError(code: "RENDER_ERROR",
+                                       message: "Cannot render texture",
+                                       details: nil)
+            }
+            DispatchQueue.main.async {
+                if failure == nil {
+                    pageTex.notifyFrameAvailable()
+                }
+                completion(failure)
+            }
+        }
     }
 
     func openDataDocument(data: Data) -> CGPDFDocument? {
@@ -299,7 +324,10 @@ enum PdfRenderError : Error {
 }
 
 class PdfPageTexture : NSObject {
-  var pixBuf : CVPixelBuffer?
+  // Guarded by lock: written on dispQueue, read on the raster thread.
+  private var pixBuf : CVPixelBuffer?
+  private var invalidated = false
+  private let lock = NSLock()
   weak var registrar: FlutterPluginRegistrar?
   var texId: Int64 = 0
   var texWidth: Int = 0
@@ -317,8 +345,34 @@ class PdfPageTexture : NSObject {
     self.texHeight = height
   }
 
+  func invalidate() {
+    lock.lock(); defer { lock.unlock() }
+    invalidated = true
+    pixBuf = nil
+  }
+
+  private var isInvalidated: Bool {
+    lock.lock(); defer { lock.unlock() }
+    return invalidated
+  }
+
+  // Main thread only.
+  func notifyFrameAvailable() {
+    if isInvalidated {
+      return
+    }
+    #if os(iOS)
+      registrar?.textures().textureFrameAvailable(texId)
+    #elseif os(macOS)
+      registrar?.textures.textureFrameAvailable(texId)
+    #endif
+  }
+
+  // Runs on dispQueue.
   func updateTex(
     page: CGPDFPage,
+    texWidth: Int,
+    texHeight: Int,
     destX: Int,
     destY: Int,
     width: Int,
@@ -330,6 +384,9 @@ class PdfPageTexture : NSObject {
     backgroundColor: String?,
     allowAntialiasing: Bool = true
   ) throws {
+    if isInvalidated {
+      return
+    }
 
     let rotatedSize = page.getRotatedSize()
     let fw = fullWidth ?? Double(rotatedSize.width)
@@ -383,17 +440,17 @@ class PdfPageTexture : NSObject {
     context?.drawPDFPage(page)
     context?.flush()
 
-    self.pixBuf = pixBuf
-    #if os(iOS)
-      registrar?.textures().textureFrameAvailable(texId)
-    #elseif os(macOS)
-      registrar?.textures.textureFrameAvailable(texId)
-    #endif
+    lock.lock()
+    if !invalidated {
+      self.pixBuf = pixBuf
+    }
+    lock.unlock()
   }
 }
 
 extension PdfPageTexture : FlutterTexture {
   func copyPixelBuffer() -> Unmanaged<CVPixelBuffer>? {
+    lock.lock(); defer { lock.unlock() }
     return pixBuf != nil ? Unmanaged<CVPixelBuffer>.passRetained(pixBuf!) : nil
   }
 }

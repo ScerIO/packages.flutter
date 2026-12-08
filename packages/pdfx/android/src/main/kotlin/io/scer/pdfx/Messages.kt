@@ -6,6 +6,8 @@ import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.pdf.PdfRenderer
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.util.SparseArray
@@ -16,6 +18,7 @@ import io.flutter.BuildConfig
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.view.TextureRegistry
 import io.flutter.view.TextureRegistry.SurfaceProducer.Callback
+import io.scer.pdfx.document.Document
 import io.scer.pdfx.resources.DocumentRepository
 import io.scer.pdfx.resources.PageRepository
 import io.scer.pdfx.resources.RepositoryItemNotFoundException
@@ -26,6 +29,8 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.lang.RuntimeException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -38,6 +43,16 @@ class Messages(private val binding : FlutterPlugin.FlutterPluginBinding,
 
     private val surfaceProducers: SparseArray<TextureRegistry.SurfaceProducer> = SparseArray()
     private val documentStatesPerSurface: SparseArray<Pigeon.UpdateTextureMessage> = SparseArray()
+
+    // Serial: PdfRenderer is not thread-safe and allows one open page at a time.
+    private val renderExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "io.scer.pdf_renderer").apply { isDaemon = true }
+    }
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private fun onMain(block: () -> Unit) {
+        mainHandler.post(block)
+    }
 
     override fun openDocumentData(
         message: Pigeon.OpenDataMessage,
@@ -111,8 +126,16 @@ class Messages(private val binding : FlutterPlugin.FlutterPluginBinding,
 
     override fun closeDocument(message: Pigeon.IdMessage) {
         try {
-            val id = message.id
-            documents.close(id!!)
+            val id = message.id!!
+            val document = documents.detach(id)
+            // After renders already queued for this document.
+            renderExecutor.execute {
+                try {
+                    document.close()
+                } catch (e: Exception) {
+                    Log.w("pdf_renderer", "closeDocument failed for $id", e)
+                }
+            }
         } catch (e: NullPointerException) {
             throw PdfRendererException("pdf_renderer", "Need call arguments: id!", null)
         } catch (e: RepositoryItemNotFoundException) {
@@ -126,31 +149,44 @@ class Messages(private val binding : FlutterPlugin.FlutterPluginBinding,
         message: Pigeon.GetPageMessage,
         result: Pigeon.Result<Pigeon.GetPageReply>
     ) {
-        val resultResponse = Pigeon.GetPageReply()
-        try {
-            val documentId = message.documentId!!
-            val pageNumber = message.pageNumber!!.toInt()
-
-            if (message.autoCloseAndroid!!) {
-                documents.get(documentId).openPage(pageNumber).use { page ->
-                    resultResponse.width = page.width.toDouble()
-                    resultResponse.height = page.height.toDouble()
-                }
-            } else {
-                val pageRenderer = documents.get(documentId).openPage(pageNumber)
-                val page = pages.register(documentId, pageRenderer)
-                resultResponse.id = page.id
-                resultResponse.width = page.width.toDouble()
-                resultResponse.height = page.height.toDouble()
-            }
-
-            result.success(resultResponse)
-        } catch (e: NullPointerException) {
+        val documentId = message.documentId
+        val pageNumber = message.pageNumber?.toInt()
+        val autoClose = message.autoCloseAndroid
+        if (documentId == null || pageNumber == null || autoClose == null) {
             result.error(PdfRendererException("pdf_renderer", "Need call arguments: documentId & page!", null))
+            return
+        }
+        val document = try {
+            documents.get(documentId)
         } catch (e: RepositoryItemNotFoundException) {
             result.error(PdfRendererException("pdf_renderer", "Document not exist in documents", null))
-        } catch (e: Exception) {
-            result.error(PdfRendererException("pdf_renderer", "Unknown error", null))
+            return
+        }
+
+        // Shares the PdfRenderer with texture rendering.
+        renderExecutor.execute {
+            try {
+                if (autoClose) {
+                    val resultResponse = Pigeon.GetPageReply()
+                    document.openPage(pageNumber).use { page ->
+                        resultResponse.width = page.width.toDouble()
+                        resultResponse.height = page.height.toDouble()
+                    }
+                    onMain { result.success(resultResponse) }
+                } else {
+                    val pageRenderer = document.openPage(pageNumber)
+                    onMain {
+                        val page = pages.register(documentId, pageRenderer)
+                        val resultResponse = Pigeon.GetPageReply()
+                        resultResponse.id = page.id
+                        resultResponse.width = page.width.toDouble()
+                        resultResponse.height = page.height.toDouble()
+                        result.success(resultResponse)
+                    }
+                }
+            } catch (e: Exception) {
+                onMain { result.error(PdfRendererException("pdf_renderer", "Unknown error", null)) }
+            }
         }
     }
 
@@ -256,11 +292,15 @@ class Messages(private val binding : FlutterPlugin.FlutterPluginBinding,
         surfaceProducer.setCallback(object : Callback {
             override fun onSurfaceAvailable() {
                 documentStatesPerSurface[id]?.let { documentUpdate ->
-                    onDocumentOrSurfaceChanged(
-                        surfaceProducer.surface,
-                        documentUpdate,
-                        result = null,
-                    )
+                    val document = try {
+                        documents.get(documentUpdate.documentId!!)
+                    } catch (e: Exception) {
+                        return
+                    }
+                    val surface = surfaceProducer.surface
+                    renderExecutor.execute {
+                        onDocumentOrSurfaceChanged(id, document, surface, documentUpdate, result = null)
+                    }
                 }
             }
 
@@ -279,24 +319,51 @@ class Messages(private val binding : FlutterPlugin.FlutterPluginBinding,
         result: Pigeon.Result<Void>
     ) {
         val texId = message.textureId!!.toInt()
-        val surfaceProducer = surfaceProducers[texId]
+        val surfaceProducer = surfaceProducers[texId] ?: run {
+            result.error(PdfRendererException("pdf_renderer", "No texture of texId=$texId", null))
+            return
+        }
         val texWidth = message.textureWidth!!.toInt()
         val texHeight = message.textureHeight!!.toInt()
         if (texWidth != 0 && texHeight != 0) {
             surfaceProducer.setSize(texWidth, texHeight)
         }
+        val document = try {
+            documents.get(message.documentId!!)
+        } catch (e: Exception) {
+            result.error(PdfRendererException("pdf_renderer", "Document not exist in documents", null))
+            return
+        }
         documentStatesPerSurface.put(texId, message)
-        onDocumentOrSurfaceChanged(surfaceProducer.surface, message, result)
+        val surface = surfaceProducer.surface
+        renderExecutor.execute {
+            onDocumentOrSurfaceChanged(texId, document, surface, message, result)
+        }
     }
 
+    // Runs on renderExecutor; replies on main.
     private fun onDocumentOrSurfaceChanged(
+        texId: Int,
+        document: Document,
         surface: Surface,
         message: Pigeon.UpdateTextureMessage,
         result: Pigeon.Result<Void>?,
     ) {
+        if (isReleased(texId)) {
+            surface.release()
+            result?.let { onMain { it.success(null) } }
+            return
+        }
         val pageNumber = message.pageNumber!!.toInt()
-        val document = documents.get(message.documentId!!)
-        document.openPage(pageNumber).use { page ->
+        val openedPage = try {
+            document.openPage(pageNumber)
+        } catch (e: Exception) {
+            // Also when the document was closed while queued.
+            surface.release()
+            result?.let { onMain { it.error(PdfRendererException("pdf_renderer", "updateTexture cannot open page", null)) } }
+            return
+        }
+        openedPage.use { page ->
             val fullWidth = message.fullWidth ?: page.width.toDouble()
             val fullHeight = message.fullHeight ?: page.height.toDouble()
             val destX = message.destinationX!!.toInt()
@@ -308,7 +375,9 @@ class Messages(private val binding : FlutterPlugin.FlutterPluginBinding,
             val backgroundColor = message.backgroundColor
 
             if (width <= 0 || height <= 0) {
-                result?.error(PdfRendererException("pdf_renderer", "updateTexture width/height == 0", null))
+                surface.release()
+                result?.let { onMain { it.error(PdfRendererException("pdf_renderer", "updateTexture width/height == 0", null)) } }
+                return
             }
 
             val mat = Matrix()
@@ -329,9 +398,14 @@ class Messages(private val binding : FlutterPlugin.FlutterPluginBinding,
 
                     it.unlockCanvasAndPost(canvas)
                 }
-                result?.success(null)
+                result?.let { onMain { it.success(null) } }
             } catch (e: Exception) {
-                result?.error(PdfRendererException("pdf_renderer", "updateTexture Unknown error", null))
+                // Texture may have been released mid-render.
+                if (isReleased(texId)) {
+                    result?.let { onMain { it.success(null) } }
+                } else {
+                    result?.let { onMain { it.error(PdfRendererException("pdf_renderer", "updateTexture Unknown error", null)) } }
+                }
             }
         }
     }
@@ -354,7 +428,13 @@ class Messages(private val binding : FlutterPlugin.FlutterPluginBinding,
         surfaceProducer?.setCallback(null)
         surfaceProducer?.release()
         surfaceProducers.remove(id)
+        documentStatesPerSurface.remove(id)
+        synchronized(releasedTextures) { releasedTextures.add(id) }
     }
+
+    private val releasedTextures = HashSet<Int>()
+
+    private fun isReleased(texId: Int): Boolean = synchronized(releasedTextures) { releasedTextures.contains(texId) }
 
     private fun openDataDocument(data: ByteArray): Pair<ParcelFileDescriptor, PdfRenderer> {
         val tempDataFile = File(binding.applicationContext.cacheDir, "$randomFilename.pdf")
