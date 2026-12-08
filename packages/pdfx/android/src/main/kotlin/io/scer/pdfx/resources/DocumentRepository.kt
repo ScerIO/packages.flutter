@@ -21,6 +21,14 @@ class DocumentRepository : Repository<Document>() {
         return document
     }
 
+    /** Removes the document without closing it. */
+    @Throws(RepositoryItemNotFoundException::class)
+    fun detach(id: String): Document {
+        val document = get(id)
+        super.close(id)
+        return document
+    }
+
     public override fun close(id: String) {
         get(id).close()
         super.close(id)
