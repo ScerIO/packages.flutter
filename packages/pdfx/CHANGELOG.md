@@ -1,3 +1,7 @@
+## NEXT
+
+* Moved `PdfViewPinch` page rendering off the main thread on iOS and Android, which blocked the UI for seconds on heavy pages, and fixed an Android 15 `FinalizerWatchdogDaemon` crash from `PdfRenderer.Page.finalize()` waiting on the PDFium lock [pull#661](https://github.com/ScerIO/packages.flutter/pull/661)
+
 ## 2.11.1
 
 * Fixed `cropRect` rendering on Android, which used the page width as the crop width, and made Android, iOS and macOS render only the requested region instead of allocating the full page [pull#649](https://github.com/ScerIO/packages.flutter/pull/649)
