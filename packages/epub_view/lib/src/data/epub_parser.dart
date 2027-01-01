@@ -37,44 +37,45 @@ ParseParagraphsResult parseParagraphs(
   EpubContent? content,
 ) {
   String? filename = '';
+  // Elements of the current file and the index of its first paragraph. Several
+  // chapters in a row can point to the same file.
+  List<dom.Element> elmList = [];
+  int fileStart = 0;
   final List<int> chapterIndexes = [];
   final paragraphs = chapters.fold<List<Paragraph>>(
     [],
     (acc, next) {
-      List<dom.Element> elmList = [];
-      if (filename != next.ContentFileName) {
+      final isNewFile = filename != next.ContentFileName;
+      if (isNewFile) {
         filename = next.ContentFileName;
         final document = EpubCfiReader().chapterDocument(next);
-        if (document != null) {
-          final result = convertDocumentToElements(document);
-          elmList = _removeAllDiv(result);
-        }
+        elmList = document == null
+            ? []
+            : _removeAllDiv(convertDocumentToElements(document));
+        fileStart = acc.length;
+        acc.addAll(elmList
+            .map((element) => Paragraph(element, chapterIndexes.length)));
       }
 
       if (next.Anchor == null) {
-        // last element from document index as chapter index
-        chapterIndexes.add(acc.length);
-        acc.addAll(elmList
-            .map((element) => Paragraph(element, chapterIndexes.length - 1)));
-        return acc;
-      } else {
-        final index = elmList.indexWhere(
-          (elm) => elm.outerHtml.contains(
-            'id="${next.Anchor}"',
-          ),
-        );
-        if (index == -1) {
-          chapterIndexes.add(acc.length);
-          acc.addAll(elmList
-              .map((element) => Paragraph(element, chapterIndexes.length - 1)));
-          return acc;
-        }
-
-        chapterIndexes.add(index);
-        acc.addAll(elmList
-            .map((element) => Paragraph(element, chapterIndexes.length - 1)));
+        chapterIndexes.add(fileStart);
         return acc;
       }
+
+      final index = elmList.indexWhere(
+        (elm) => elm.outerHtml.contains(
+          'id="${next.Anchor}"',
+        ),
+      );
+      if (index != -1) {
+        chapterIndexes.add(fileStart + index);
+      } else {
+        // Stay at the previous chapter of this file to keep the indexes sorted
+        chapterIndexes.add(
+          isNewFile || chapterIndexes.isEmpty ? fileStart : chapterIndexes.last,
+        );
+      }
+      return acc;
     },
   );
 
