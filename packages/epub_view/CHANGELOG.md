@@ -1,3 +1,7 @@
+## NEXT
+
+* Fixed table of contents navigation and the current chapter in books where several chapters share a file or start at an anchor [issue#658](https://github.com/ScerIO/packages.flutter/issues/658)
+
 ## 3.3.0
 
 * Added support for opening books from a URL via `EpubDocument.openUrl` [pull#470](https://github.com/ScerIO/packages.flutter/pull/470)
